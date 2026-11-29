@@ -42,7 +42,10 @@ function sleep(ms: number): Promise<void> {
  * a few seconds — and dropping them *before* executing them (a missing reply to `rcon set` left the
  * cvar unchanged every time), so a retry doesn't run a command twice in that case.
  */
-export async function sendOobQuery(payload: string, options: UdpTransportOptions): Promise<OobPacket> {
+export async function sendOobQuery(
+  payload: string,
+  options: UdpTransportOptions,
+): Promise<OobPacket> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= options.retries; attempt++) {
     if (attempt > 0 && options.retryDelayMs > 0) {
@@ -65,20 +68,30 @@ export async function sendOobQuery(payload: string, options: UdpTransportOptions
  * Joins a multi-packet response: every packet repeats the header line (e.g. `print`), and the
  * bodies are raw continuations of one another — a split can land mid-line, so they're
  * concatenated as-is, never with a separator. Packets with a different header aren't part of
- * this response and are ignored.
+ * this response and are ignored. The result records `bodyJunctions` — the offsets into the
+ * joined body where each following packet begins — so parsers can tell where the engine's
+ * print chunks ended (see `OobPacket.bodyJunctions`).
  */
 export function mergePackets(packets: OobPacket[]): OobPacket {
   const [first] = packets;
+  const parts = packets.filter((packet) => packet.header === first.header);
+  const bodyJunctions: number[] = [];
+  let offset = 0;
+  for (const part of parts.slice(0, -1)) {
+    offset += part.body.length;
+    bodyJunctions.push(offset);
+  }
   return {
     header: first.header,
-    body: packets
-      .filter((packet) => packet.header === first.header)
-      .map((packet) => packet.body)
-      .join(''),
+    body: parts.map((packet) => packet.body).join(''),
+    bodyJunctions,
   };
 }
 
-function sendOnce(payload: string, options: UdpTransportOptions): Promise<OobPacket> {
+function sendOnce(
+  payload: string,
+  options: UdpTransportOptions,
+): Promise<OobPacket> {
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket('udp4');
     const packets: OobPacket[] = [];
@@ -121,7 +134,10 @@ function sendOnce(payload: string, options: UdpTransportOptions): Promise<OobPac
       // no further packet shows up within multiPacketWaitMs.
       clearTimeout(timer);
       clearTimeout(quietTimer);
-      quietTimer = setTimeout(() => settle(() => resolve(mergePackets(packets))), options.multiPacketWaitMs);
+      quietTimer = setTimeout(
+        () => settle(() => resolve(mergePackets(packets))),
+        options.multiPacketWaitMs,
+      );
     });
 
     const packet = buildOobPacket(payload, options.encoding);

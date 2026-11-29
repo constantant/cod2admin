@@ -141,6 +141,10 @@ const createRconClient = (server: {
       console.warn(
         `rcon status reply damaged (attempt ${attempt}); bad rows: ${JSON.stringify(rows.map(maskAddress))}; raw reply: ${JSON.stringify(maskAddress(raw))}`,
       ),
+    onSplitRepaired: (line, cuts) =>
+      console.warn(
+        `rcon status spliced row repaired at print-chunk cut(s) ${JSON.stringify(cuts)}; line: ${JSON.stringify(maskAddress(line))}`,
+      ),
   });
 
 /** Keeps IPs out of the log: the last two octets of any address are blanked. */

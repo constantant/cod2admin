@@ -342,11 +342,18 @@ export class MiniAppState {
         old.ip !== undefined &&
         old.ip === ip
       ) {
+        // Spliced rows (docs/PLAN.md §2.4) and crafted nicknames can carry more than one
+        // address-shaped token in a physical row, so mask EVERY IPv4 occurrence — `ip:port`
+        // (as one token) and bare IPv4 too — not just the first `ip:port`. The lookarounds
+        // keep partial digits of longer numbers out of the mask.
         const row =
           status.raw
             .split(/\r?\n/)
             .find((line) => new RegExp(`^\\s*${player.num}\\s`).test(line))
-            ?.replace(/\d{1,3}(?:\.\d{1,3}){3}:-?\d+/, '<address>') ?? '';
+            ?.replace(
+              /(?<!\d)\d{1,3}(?:\.\d{1,3}){3}(?::\-?\d+)?(?!-?\d)/g,
+              '<address>',
+            ) ?? '';
         console.warn(
           `Mini App: slot ${player.num} on "${alias}" changed name "${old.name}" -> "${player.name}" with the same IP; raw row: ${JSON.stringify(row)}`,
         );

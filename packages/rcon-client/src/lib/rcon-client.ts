@@ -1,3 +1,4 @@
+import type { OobPacket } from './protocol.js';
 import { RateLimiter } from './rate-limiter.js';
 import {
   parseCvarBlock,
@@ -7,6 +8,7 @@ import {
   parseMapRotationEntries,
   parseOobPlayerLine,
   parseRconStatusTable,
+  plainDisplayName,
   stripColorCodes,
   type RotationEntry,
 } from './status-parser.js';
@@ -135,6 +137,42 @@ function userinfoForName(reply: string, requestedName: string): CvarMap {
 }
 
 /**
+ * Shortest prefix/suffix a name may share with the other side for `splitNameMatches` to
+ * accept it. Genuine repaired halves carry real (full or truncated-by-rendering) names, so
+ * they never rely on tiny overlaps — while a nickname-crafting attacker, who sees every name
+ * on the scoreboard, trivially wins one-letter collisions like ghost `Z` vs `Zeppelin`
+ * (tester finding S4, docs/PLAN.md §2.4). Four characters keeps truncation and color-code
+ * rendering tolerance without handing the attacker a free match.
+ */
+const NAME_FRAGMENT_FLOOR = 4;
+
+/**
+ * Name agreement for `status()`'s OOB cross-validation of split-repaired rows (docs/PLAN.md
+ * §2.4): both sides are already plain display names; accept equality always, or one side
+ * being a prefix or suffix of the other only when that shared piece is at least
+ * `NAME_FRAGMENT_FLOOR` characters long. An empty side never matches: `""` is a prefix of
+ * everything, and a row whose name survived the split empty could be anything.
+ */
+function splitNameMatches(statusName: string, oobName: string): boolean {
+  if (statusName === '' || oobName === '') {
+    return false;
+  }
+  if (statusName === oobName) {
+    return true;
+  }
+  // When one name contains the other as a prefix/suffix, the shared piece is the shorter
+  // name — so the floor applies to its length.
+  const [shorter, longer] =
+    statusName.length <= oobName.length
+      ? [statusName, oobName]
+      : [oobName, statusName];
+  if (shorter.length < NAME_FRAGMENT_FLOOR) {
+    return false;
+  }
+  return longer.startsWith(shorter) || longer.endsWith(shorter);
+}
+
+/**
  * Pure TS client for the Quake3/CoD out-of-band UDP RCON protocol (docs/PLAN.md §2.4/§3.1).
  * No game-specific knowledge beyond parsing `status`/`players` output.
  */
@@ -150,6 +188,7 @@ export class RconClient {
   private readonly rateLimiter: RateLimiter;
   private readonly mapReplyTimeoutMs: number;
   private readonly onDamagedStatus: RconClientOptions['onDamagedStatus'];
+  private readonly onSplitRepaired: RconClientOptions['onSplitRepaired'];
 
   constructor(options: RconClientOptions) {
     this.host = options.host;
@@ -165,6 +204,7 @@ export class RconClient {
       options.minSendIntervalMs ?? DEFAULT_MIN_SEND_INTERVAL_MS,
     );
     this.onDamagedStatus = options.onDamagedStatus;
+    this.onSplitRepaired = options.onSplitRepaired;
     this.mapReplyTimeoutMs =
       options.mapReplyTimeoutMs ?? DEFAULT_MAP_REPLY_TIMEOUT_MS;
   }
@@ -178,7 +218,13 @@ export class RconClient {
     return parseCvarBlock(body.split('\n')[0] ?? '');
   }
 
-  /** Public OOB query — cvars + a minimal player list (score/ping/name, no IP). */
+  /**
+   * Public OOB query — cvars + a minimal player list (score/ping/name, no IP).
+   * Each player's `slot` is IMPLIED by the line's position (ascending connected clients,
+   * slot numbers never printed): it equals the real slot only while the roster is dense
+   * from 0, and any roster gap shifts every later line down — treat it as an approximation
+   * (`parseOobPlayerLine`, docs/PLAN.md §2.4).
+   */
   async getStatus(): Promise<{ cvars: CvarMap; players: OobStatusPlayer[] }> {
     const { header, body } = await this.query('getstatus');
     if (header !== 'statusResponse') {
@@ -186,40 +232,149 @@ export class RconClient {
     }
     const lines = body.split('\n');
     const cvars = parseCvarBlock(lines[0] ?? '');
-    const players = lines
-      .slice(1)
-      .map(parseOobPlayerLine)
-      .filter((player): player is OobStatusPlayer => player !== null);
+    const players: OobStatusPlayer[] = [];
+    lines.slice(1).forEach((line, idx) => {
+      const player = parseOobPlayerLine(line, idx);
+      if (player) {
+        players.push(player);
+      }
+    });
     return { cvars, players };
   }
 
   /** Sends a raw rcon command and returns the server's raw `print` response text. */
   async rcon(command: string): Promise<string> {
-    const { header, body } = await this.query(
-      `rcon ${this.password} ${command}`,
-    );
-    if (header !== 'print') {
+    return (await this.rconPacket(command)).body;
+  }
+
+  /** `rcon` keeping the packet framing: the merged body plus its print-chunk junctions. */
+  private async rconPacket(command: string): Promise<OobPacket> {
+    const packet = await this.query(`rcon ${this.password} ${command}`);
+    if (packet.header !== 'print') {
       throw new Error(
-        `Unexpected response header for rcon "${command}": "${header}"`,
+        `Unexpected response header for rcon "${command}": "${packet.header}"`,
       );
     }
-    return body;
+    return packet;
   }
 
   /** Detailed status/player table via `rcon status` — includes IPs, unlike getStatus(). */
   async status(): Promise<ServerStatus> {
     // A reply can lose or reorder a UDP packet and splice two rows together (a name next to
-    // someone else's half-IP). Ask again a couple of times; the last answer is kept, minus the
-    // rows that still fail the shape check.
-    let status = parseRconStatusTable(await this.rcon('status'));
-    for (let attempt = 1; attempt <= 2 && status.damagedRows?.length; attempt++) {
-      this.onDamagedStatus?.(status.raw, status.damagedRows, attempt);
-      status = parseRconStatusTable(await this.rcon('status'));
+    // someone else's half-IP), or arrive with the newline between two rows eaten at a print-
+    // chunk boundary (docs/PLAN.md §2.4). Ask again a couple of times and keep the attempt
+    // with the FEWEST damaged rows (the first one wins ties): that damage is often
+    // deterministic — the same reply re-chunks the same way — so a later attempt can repeat
+    // or add to the earlier one's, and keeping the last answer would throw away better bytes.
+    // Every damaged reply reaches `onDamagedStatus` exactly once, under the number of the
+    // attempt it really came from: a reply is reported when a better one overtakes it or when
+    // it is discarded (the last attempt used to go unlogged), and the reply that ends up kept
+    // is reported last, under its own attempt number — never as a fresh attempt 3.
+    // Each parse gets that reply's own print-chunk junctions — the physical evidence the
+    // spliced-row repair must have before splitting anything (docs/PLAN.md §2.4) — plus the
+    // split-repair audit hook, so every repair the parser accepts is recorded.
+    const parseOptions = {
+      onSplitRepaired: this.onSplitRepaired,
+    };
+    const first = await this.rconPacket('status');
+    let best = parseRconStatusTable(first.body, {
+      ...parseOptions,
+      printChunkJunctions: first.bodyJunctions,
+    });
+    let bestAttempt = 1;
+    let last = best;
+    for (let attempt = 2; attempt <= 3 && last.damagedRows?.length; attempt++) {
+      const next = await this.rconPacket('status');
+      last = parseRconStatusTable(next.body, {
+        ...parseOptions,
+        printChunkJunctions: next.bodyJunctions,
+      });
+      const lastDamaged = last.damagedRows ?? [];
+      const bestDamaged = best.damagedRows ?? [];
+      if (lastDamaged.length < bestDamaged.length) {
+        this.onDamagedStatus?.(best.raw, bestDamaged, bestAttempt);
+        best = last;
+        bestAttempt = attempt;
+      } else if (lastDamaged.length > 0) {
+        this.onDamagedStatus?.(last.raw, lastDamaged, attempt);
+      }
     }
+    const bestDamaged = best.damagedRows ?? [];
+    if (bestDamaged.length > 0) {
+      this.onDamagedStatus?.(best.raw, bestDamaged, bestAttempt);
+    }
+    return this.crossValidateSplitRepaired(best);
+  }
+
+  /**
+   * OOB cross-validation of split-repaired rows (docs/PLAN.md §2.4). A crafted nickname can
+   * plant status-line garbage whose embedded cut lands within ±16 bytes of a real print-chunk
+   * junction and whose fabricated slot ordering happens to pass the parser — producing rows
+   * that never existed, one of them possibly wearing an attacker-typed IP. So whenever the
+   * kept reply contains any row tagged `splitRepaired`, ask the server itself with one extra
+   * OOB `getstatus` (real names, nothing the attacker controls) and accept the repairs only
+   * when the two rosters agree COMPLETELY:
+   *
+   *  - the `status` reply has no damaged rows (otherwise its roster is incomplete and can't
+   *    be lined up — checked before the query, so it costs nothing);
+   *  - no two rows of the reply claim the same slot (a flagged row squatting on a slot is
+   *    fabricated even when its name is an exact copy, tester finding C6);
+   *  - `getstatus` lists exactly as many players as the reply holds — a ghost at a made-up
+   *    slot adds a row OOB doesn't have;
+   *  - and, pairing the reply's rows sorted by slot with the OOB lines in order, every pair
+   *    agrees on the plain name (equal, or prefix/suffix sharing at least
+   *    `NAME_FRAGMENT_FLOOR` characters). Intact rows are checked too: they prove the
+   *    alignment, so a roster change between the two queries also fails the check.
+   *
+   * Why rank and not line index: `getstatus` prints one line per connected client in
+   * ascending slot order but never prints the slot number. On a real server the occupied
+   * slots have gaps (players leave), so line index ≠ slot — matching by index would drop
+   * every genuine repair behind a gap. The `status` reply itself lists every occupied slot,
+   * so a row's rank among them IS its OOB line.
+   *
+   * All or nothing: if any rule fails — or `getStatus()` throws or times out — EVERY flagged
+   * player is dropped (the halves of one splice stand or fall together), unflagged rows are
+   * never touched. One real player missing from one display is acceptable; a ghost ban is
+   * not. When nothing is flagged this issues zero extra queries.
+   *
+   * What remains (docs/PLAN.md §2.4): OOB has no IPs, so a ghost that slips through would
+   * need a real player to connect between the two queries at the matching rank with a
+   * name clearing the floor against the ghost's — a timing window of milliseconds. The
+   * `onSplitRepaired` audit hook records every accepted repair as a compensating control.
+   */
+  private async crossValidateSplitRepaired(
+    status: ServerStatus,
+  ): Promise<ServerStatus> {
+    if (!status.players.some((player) => player.splitRepaired)) {
+      return status; // no repaired splits in the kept reply: zero extra queries
+    }
+    const dropFlagged = (): ServerStatus => ({
+      ...status,
+      players: status.players.filter((player) => !player.splitRepaired),
+    });
     if (status.damagedRows?.length) {
-      this.onDamagedStatus?.(status.raw, status.damagedRows, 3);
+      return dropFlagged(); // incomplete roster: can't be lined up with getstatus
     }
-    return status;
+    const slots = new Set(status.players.map((player) => player.num));
+    if (slots.size !== status.players.length) {
+      return dropFlagged(); // two rows on one slot: one of them is fabricated
+    }
+    let oobPlayers: OobStatusPlayer[];
+    try {
+      oobPlayers = (await this.getStatus()).players;
+    } catch {
+      return dropFlagged(); // fail closed: unverified splits do not leave the client
+    }
+    if (oobPlayers.length !== status.players.length) {
+      return dropFlagged(); // a ghost row, or the roster changed between the queries
+    }
+    const bySlot = [...status.players].sort((a, b) => a.num - b.num);
+    const aligned = bySlot.every((player, rank) => {
+      const name = plainDisplayName(player.name);
+      const oobName = plainDisplayName(oobPlayers[rank]?.name ?? '');
+      return name === oobName || splitNameMatches(name, oobName);
+    });
+    return aligned ? status : dropFlagged();
   }
 
   /**

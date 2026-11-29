@@ -142,6 +142,85 @@ dedicated servers:
     the fact that `name` is the only column that can contain spaces. The columns before it
     are the first tokens of the row, the columns after it are the last tokens, and the name
     is the text between them. On the same server, all 34 rows then parsed with real IPs.
+  - **Spliced status rows (found 2026-11-28 in the mini-app's live player list, fixed same
+    day; hardened 2026-11-28 after a security review).** The engine prints `status` through
+    ~1303-byte UDP print chunks (the multi-packet join above), and when the newline between
+    two rows falls exactly on a chunk boundary it is sometimes eaten — the separator can also
+    survive as a lone `\r` — so two individually well-formed rows arrive as one physical
+    line. Every token anchor still lines up (the first row's `num score ping guid`, the
+    second row's `lastmsg address qport rate`), so the shape check can't catch it: the list
+    shows one poisoned row — name = a fragment of the raw reply, head = the first player's,
+    IP = the second player's — and the second player is simply missing (count short by one).
+    A ban/mute/VPN-kick taken from such a row records the wrong player's IP. Repairing is
+    safe only behind three gates in `splitSplicedStatusLine` plus one caller check. **Gate
+    1, positional shape:** address-shaped tokens are counted POSITIONALLY — a token counts
+    as an address only where the address column can legally sit (numeric `lastmsg` before
+    it, numeric `qport`/`rate` after, room for a row head before the run; the bots'
+    `loopback`/`bot` forms must pass the same positional check). A healthy row has exactly
+    one candidate; two mean a possible splice. Counting the shapes anywhere instead
+    false-positives on healthy names containing a standalone `bot`/`loopback` (`bot hunter`)
+    and would drop that player on every retry. **Gate 2, valid named halves:** every piece
+    parses as a complete row under the normal per-row logic AND keeps a non-empty player
+    name (a nameless half means the cut landed inside the first row's name; the pathological
+    example is the name `aa 1 bot 7 77 8 9 123 456`; recursive for further splices). **Gate
+    3, physical evidence:** every cut must land within 16 bytes of a print-chunk junction
+    the transport reports — `mergePackets` records where each UDP packet's body starts in
+    the joined reply (`OobPacket.bodyJunctions`), `RconClient#status()` passes those offsets
+    to `parseRconStatusTable(raw, { printChunkJunctions })`, and a cut with no junction near
+    it cannot have been made by the engine's chunker: either a crafted nickname or a
+    fragment parsed without junction evidence, neither of which may be split. Finally the
+    **slot-order check** (`splitSlotsPlausible`): a repaired split's slots must ascend, and
+    the last one must stay below the next physical line's slot when that line parses — the
+    engine prints slots ascending. Failing any gate, the line goes to the damaged path
+    (re-query) instead of risking a mis-split. Why the evidence matters: a crafted nickname
+    like `X 9 1.2.3.4:80 7 7 5 6 7 0 Z` turns ONE healthy line into two fully-valid-looking
+    players — a ghost wearing the IP written INTO the name (attacker-chosen; IP bans apply
+    to every server, mutes match by IP) plus a row with a fabricated slot that absorbs
+    slot-targeted kicks. Residual risk (honest): a crafted nickname longer than any real
+    one, visible in the player list as status-line garbage, can still split if its embedded
+    cut lands within the ±16-byte tolerance of a real chunk junction — a ~32-byte window in
+    the ~1293-byte chunk spacing, so on a busy server roughly 3–4% of snapshots align, and
+    recurring within minutes is normal — AND the slot-order check happens not to reject it.
+    That check has three openings, not one: the crafted row is the table's last row (no
+    comparator line at all); any free-slot gap ahead gives the fabricated slot room (a
+    fabricated slot 5 passes between real slots 1 and 7 as 1 < 5 < 7, and slot gaps are
+    routine on a public server); or the next physical line is itself unparseable (ordinary
+    packet damage), which leaves no comparator. So every player produced by an accepted
+    repair is tagged `splitRepaired`, and `RconClient#status()` cross-validates tagged rows
+    against one extra out-of-band `getstatus` query — a real connected-client list nothing
+    the nickname controls can forge (zero extra queries when nothing is tagged; the
+    parse-level audit hook `onSplitRepaired` fires on every accepted repair — per parse,
+    so re-queries repeat the log, known informational noise — and the gateway records the
+    masked line and every cut). The repairs are accepted only when the whole reply lines up with the
+    OOB answer, all or nothing: the reply has no damaged rows and no two rows on one slot
+    (checked before the query — a tagged row squatting on another row's slot is fabricated
+    even with an exact copy of that player's name), `getstatus` lists exactly as many
+    players as the reply holds, and pairing the reply's rows sorted by slot with the OOB
+    lines in order, every pair's plain display names are equal or one is a prefix/suffix of
+    the other at least 4 characters long. Intact rows are checked too: they prove the
+    alignment, so a roster change between the two queries also fails it. The pairing is by
+    RANK, not line index: the OOB response never prints slot numbers, and on a real server
+    the occupied slots have gaps, so line index ≠ slot — matching by index (the first cut of
+    this gate, 2026-11-29) dropped every genuine repair behind a gap, i.e. nearly always on
+    the production server. The `status` reply itself lists every occupied slot, so a row's
+    rank among them is its OOB line. If any rule fails, or the OOB query fails or times out,
+    EVERY tagged player is dropped (the halves of one splice stand or fall together) —
+    fail-closed: one transient display miss is acceptable, a ghost ban is not. A ghost at a
+    fabricated slot makes the reply one row longer than the OOB list, so it takes every
+    tagged row with it — including the attacker's head half that could carry an IP typed
+    into the nickname, and the gap collisions and exact-name copies the index-based version
+    let through. What still gets through, honestly: OOB carries no IPs, so a ghost can pass
+    only if a real player connects between `status` and `getstatus` (milliseconds apart) at
+    the ghost's rank with a name that clears the 4-character floor against the ghost's — a
+    timing window the attacker doesn't control; the audit log is the compensating control.
+    The gateway-side follow-up (suppress or re-verify the `ip` field of `splitRepaired`
+    rows in ban-targeting paths) stays open as defence in depth for that race. Since genuine splices are
+    a deterministic print-boundary artifact, re-querying often returns the same broken
+    bytes, so
+    `RconClient#status()` keeps the attempt with the fewest damaged rows (first attempt wins
+    ties) rather than the last reply, reporting every damaged reply once under its real
+    attempt number and the kept reply last; the mini-app's raw-row log masks every IPv4 in
+    the line, with or without a port.
 - **`ban.txt` (checked live against the dev server, 2026-10-06).** Each line is
   `<guid> <name>\r\n`. The commands that touch it behave like this:
   - `banClient <slot>` writes the line and drops the player. It refuses a GUID-0 player

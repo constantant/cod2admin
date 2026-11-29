@@ -97,6 +97,15 @@ describe('parseOobPlayerLine', () => {
     });
   });
 
+  it('carries the optional implied slot through', () => {
+    expect(parseOobPlayerLine('5 42 "PlayerOne"', 15)).toEqual({
+      score: 5,
+      ping: 42,
+      name: 'PlayerOne',
+      slot: 15,
+    });
+  });
+
   it('returns null for lines that do not match the expected shape', () => {
     expect(parseOobPlayerLine('not a player line')).toBeNull();
     expect(parseOobPlayerLine('')).toBeNull();
@@ -353,6 +362,322 @@ describe('parseRconStatusTable', () => {
     const status = parseRconStatusTable(table);
 
     expect(status.players[0].port).toBe(52931);
+  });
+
+  it('repairs two rows that arrived spliced into one line (print-chunk boundary ate the newline, docs/PLAN.md §2.4)', () => {
+    // Exact repro line from the live mini-app player list (2026-11-28): the newline between
+    // rows 15 and 16 was eaten at a ~1303-byte UDP print-chunk boundary, so the list showed
+    // one row named `dopamine 0 188.32.46.244:28960 1345 25000 16 31 113 0 MAXIMUS D.M.`
+    // wearing MAXIMUS's IP, and MAXIMUS himself was missing — a ban or kick taken from that
+    // row would record the wrong player's IP. Both halves are individually well-formed, so
+    // the shape check can't catch this; the repair additionally requires the transport's
+    // print-chunk junction evidence at the cut — here, the boundary the transport would
+    // report for this reply, i.e. the byte offset where row 16's text starts.
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      '',
+    ].join('\n');
+    const junction = table.indexOf('16    31  113');
+
+    const status = parseRconStatusTable(table, {
+      printChunkJunctions: [junction],
+    });
+
+    expect(status.damagedRows).toEqual([]);
+    expect(status.players).toEqual([
+      {
+        num: 15,
+        score: 59,
+        ping: 23,
+        guid: '812685',
+        name: 'dopamine',
+        lastmsg: 0,
+        ip: '188.32.46.244',
+        port: 28960,
+        qport: 1345,
+        rate: 25000,
+        splitRepaired: true,
+      },
+      {
+        num: 16,
+        score: 31,
+        ping: 113,
+        guid: '0',
+        name: 'MAXIMUS D.M.',
+        lastmsg: 100,
+        ip: '46.197.101.202',
+        port: 28960,
+        qport: 1345,
+        rate: 25000,
+        splitRepaired: true,
+      },
+    ]);
+  });
+
+  it('repairs the same splice when the separator survived as a lone CR', () => {
+    // The line splitter keeps a lone CR inside its line, where it looks the same to the token
+    // parser, so detection and repair work identically. The junction sits one byte before the
+    // cut (right after the surviving CR) — inside the documented drift.
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000\r 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      '',
+    ].join('\n');
+    const cut = table.indexOf('16    31  113');
+
+    const status = parseRconStatusTable(table, {
+      printChunkJunctions: [cut - 1],
+    });
+
+    expect(status.damagedRows).toEqual([]);
+    expect(
+      status.players.map(({ num, name, guid, ip }) => ({
+        num,
+        name,
+        guid,
+        ip,
+      })),
+    ).toEqual([
+      { num: 15, name: 'dopamine', guid: '812685', ip: '188.32.46.244' },
+      { num: 16, name: 'MAXIMUS D.M.', guid: '0', ip: '46.197.101.202' },
+    ]);
+  });
+
+  it('repairs a splice up to 16 bytes off a junction and refuses it just outside', () => {
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      '',
+    ].join('\n');
+    const cut = table.indexOf('16    31  113');
+
+    for (const drift of [-16, -1, 0, 1, 16]) {
+      const status = parseRconStatusTable(table, {
+        printChunkJunctions: [cut + drift],
+      });
+      expect(
+        status.players.map((player) => player.num),
+        `drift ${drift}`,
+      ).toEqual([15, 16]);
+      expect(status.damagedRows, `drift ${drift}`).toEqual([]);
+    }
+
+    for (const drift of [-17, 17]) {
+      const status = parseRconStatusTable(table, {
+        printChunkJunctions: [cut + drift],
+      });
+      // No junction at the cut: the chunker cannot have cut here — the line is dropped and
+      // retried (pre-fix-safe), never split.
+      expect(status.players, `drift ${drift}`).toEqual([]);
+      expect(status.damagedRows, `drift ${drift}`).toHaveLength(1);
+    }
+  });
+
+  it('never splits a detected splice without junction evidence (no options, or none near)', () => {
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      '',
+    ].join('\n');
+
+    // Fragment callers (no options at all) and single-packet replies (empty junction list) get
+    // the same refuse-and-damage treatment; so does a junction far from the cut.
+    const noOptions = parseRconStatusTable(table);
+    expect(noOptions.players).toEqual([]);
+    expect(noOptions.damagedRows).toHaveLength(1);
+
+    const empty = parseRconStatusTable(table, { printChunkJunctions: [] });
+    expect(empty.players).toEqual([]);
+    expect(empty.damagedRows).toHaveLength(1);
+
+    const far = parseRconStatusTable(table, { printChunkJunctions: [0] });
+    expect(far.players).toEqual([]);
+    expect(far.damagedRows).toHaveLength(1);
+  });
+
+  it('parses a row whose name contains an address-shaped token that cannot be a positional address', () => {
+    // Positional splice detection: `1.2.3.4:28960` inside the name is not flanked by the
+    // numeric lastmsg/qport/rate neighbours an address column legally has (its predecessor
+    // would have to be the row's `lastmsg`), so it never counts as an address candidate and
+    // no split is attempted — the row keeps its full name and its own IP.
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      '  0     0   48      0 const^7                 0 172.18.0.1:28960       1199 25000',
+      ' 44    12   55 777000 1.2.3.4:28960 Cheater 0 198.51.100.44:28960     999 25000',
+      '',
+    ].join('\n');
+
+    const status = parseRconStatusTable(table);
+
+    expect(status.damagedRows).toEqual([]);
+    expect(
+      status.players.map(({ num, name, ip }) => ({ num, name, ip })),
+    ).toEqual([
+      { num: 0, name: 'const', ip: '172.18.0.1' },
+      { num: 44, name: '1.2.3.4:28960 Cheater', ip: '198.51.100.44' },
+    ]);
+  });
+
+  it('routes a two-address-shaped-token name whose split fails validation to damagedRows', () => {
+    // `1.2.3.4:28960` flanked by numbers DOES pass the positional check, so the line has two
+    // address candidates and a split is attempted — but the "second row" (the real tail, too
+    // short to be a row) fails validation, and the whole line goes to damagedRows (retry +
+    // onDamagedStatus) rather than risk a mis-split.
+    const table = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      ' 44    12   55 777000 aa 99 1.2.3.4:28960 55 66 0 198.51.100.44:28960 999 25000',
+      '',
+    ].join('\n');
+
+    const status = parseRconStatusTable(table);
+
+    expect(status.players).toEqual([]);
+    expect(status.damagedRows).toHaveLength(1);
+    expect(status.damagedRows?.[0]).toContain('1.2.3.4:28960');
+  });
+
+  it('tags split-produced players with splitRepaired and leaves normal rows untagged', () => {
+    // Provenance for `RconClient#status()`'s OOB cross-validation (docs/PLAN.md §2.4): both
+    // halves of an accepted splice carry `splitRepaired: true`; rows parsed from their own
+    // intact physical line never carry the field, and a line routed to damagedRows yields
+    // nothing at all.
+    const raw = [
+      'map: mp_toujane',
+      'num score ping guid   name            lastmsg address               qport rate',
+      '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+      '  0     5   42      0 GoodOne^7             0 123.45.67.89:12345       54321 25000',
+      ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      ' 32     0   -1      0 GokTURK^7             100 10014.224.155:28960     916 25000',
+      '',
+    ].join('\n');
+
+    const status = parseRconStatusTable(raw, {
+      printChunkJunctions: [raw.indexOf('16    31')],
+    });
+
+    expect(status.damagedRows).toHaveLength(1);
+    expect(status.players.map((player) => player.num)).toEqual([0, 15, 16]);
+    expect(status.players.map((player) => player.splitRepaired)).toEqual([
+      undefined,
+      true,
+      true,
+    ]);
+    expect('splitRepaired' in (status.players[0] ?? {})).toBe(false);
+  });
+
+  describe('onSplitRepaired audit hook', () => {
+    it('fires once per accepted split with the raw line and every cut', () => {
+      // Single cut, junction 5 bytes off: one call carrying the raw physical line and
+      // {cutOffset into the reply, distance to the nearest junction}.
+      const raw = [
+        'map: mp_toujane',
+        'num score ping guid   name            lastmsg address               qport rate',
+        '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+        ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+        '',
+      ].join('\n');
+      const cut = raw.indexOf('16    31');
+      const calls: { line: string; cuts: unknown }[] = [];
+
+      const status = parseRconStatusTable(raw, {
+        printChunkJunctions: [cut + 5],
+        onSplitRepaired: (line, cuts) => calls.push({ line, cuts }),
+      });
+
+      expect(status.damagedRows).toEqual([]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.line).toBe(
+        ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+      );
+      expect(calls[0]?.cuts).toEqual([{ cutOffset: cut, junctionDistance: 5 }]);
+    });
+
+    it('carries every cut of a multi-cut line in one call', () => {
+      const row =
+        ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000 17     0   77 333333 third row       0 203.0.113.5:28960       99 25000';
+      const t = [
+        'map: mp_toujane',
+        'num score ping guid   name            lastmsg address               qport rate',
+        '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+        row,
+        '',
+      ].join('\n');
+      const cuts: unknown[] = [];
+
+      parseRconStatusTable(t, {
+        printChunkJunctions: [t.indexOf('16    31'), t.indexOf('17     0')],
+        onSplitRepaired: (_line, lineCuts) => cuts.push(...lineCuts),
+      });
+
+      expect(cuts).toEqual([
+        { cutOffset: t.indexOf('16    31'), junctionDistance: 0 },
+        { cutOffset: t.indexOf('17     0'), junctionDistance: 0 },
+      ]);
+    });
+
+    it('never fires for refused splits (no junction, junction far away, or a failed gate)', () => {
+      const raw = [
+        'map: mp_toujane',
+        'num score ping guid   name            lastmsg address               qport rate',
+        '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+        ' 15    59   23 812685 dopamine        0 188.32.46.244:28960  1345 25000 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000',
+        '',
+      ].join('\n');
+      const cut = raw.indexOf('16    31');
+      let fired = 0;
+      const hook = { onSplitRepaired: () => fired++ };
+
+      // Gate 3 refusals: no junctions at all, one far outside tolerance, and one just outside.
+      parseRconStatusTable(raw, hook);
+      parseRconStatusTable(raw, {
+        printChunkJunctions: [0],
+        ...hook,
+      });
+      parseRconStatusTable(raw, {
+        printChunkJunctions: [cut + 17],
+        ...hook,
+      });
+      // Gate 2 refusal despite a planted junction: nameless split half. The line splits at
+      // `9 123 456...` — whose "second row" would be nameless — so the split is refused even
+      // with junction evidence exactly at the cut.
+      const nameless = [
+        'map: mp_toujane',
+        'num score ping guid   name            lastmsg address               qport rate',
+        '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+        '  5    10   40  12345 aa 1 bot 7 77 8 9 123 456 0 188.32.46.244:28960 1345 25000',
+        '',
+      ].join('\n');
+      parseRconStatusTable(nameless, {
+        printChunkJunctions: [nameless.indexOf('9 123 456')],
+        ...hook,
+      });
+      // An ordinary healthy table never fires either.
+      parseRconStatusTable(
+        [
+          'map: mp_toujane',
+          'num score ping guid   name            lastmsg address               qport rate',
+          '--- ----- ---- ------ --------------- ------- --------------------- ----- -----',
+          '  0     5   42      0 GoodOne^7             0 123.45.67.89:12345       54321 25000',
+          '',
+        ].join('\n'),
+        { printChunkJunctions: [10, 20, 30], ...hook },
+      );
+
+      expect(fired).toBe(0);
+    });
   });
 });
 
