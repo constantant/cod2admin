@@ -1,3 +1,14 @@
+## [1.27.4](https://github.com/constantant/cod2admin/releases/tag/v1.27.4) (2026-11-29)
+
+### 🩹 Fixes
+
+- **rcon-client:** repair spliced status rows and cross-validate repairs ([#18](https://github.com/constantant/cod2admin/pull/18))
+
+### ❤️ Thank You
+
+- Claude Opus 5.5
+- Konstantin
+
 ## [1.27.3](https://github.com/constantant/cod2admin/releases/tag/v1.27.3) (2026-11-28)
 
 ### 🩹 Fixes
