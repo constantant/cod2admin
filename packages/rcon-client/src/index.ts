@@ -12,6 +12,7 @@ export {
   plainDisplayName,
   stripColorCodes,
   type RotationEntry,
+  type StatusParseOptions,
 } from './lib/status-parser.js';
 export {
   buildOobPacket,

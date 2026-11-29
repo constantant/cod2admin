@@ -86,6 +86,48 @@ describe('MiniAppState.fetchStatus name changes', () => {
     warn.mockRestore();
   });
 
+  it('masks EVERY address token in the logged raw row, not just the first (spliced rows)', async () => {
+    // A spliced physical row (docs/PLAN.md §2.4) carries two `d.d.d.d:port` tokens. Here the
+    // rename itself puts an extra address token in front of the real one, so the logged row
+    // must have BOTH masked — the pre-fix `replace` without the `g` flag masked only the
+    // first, leaking the player's real IP (or the neighbour's) into the log.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { state, setRows } = setup();
+    setRows([{ num: 20, name: 'hacker', ip: '203.0.113.7' }]);
+    await state.fetchStatus('main');
+    setRows([{ num: 20, name: '1.2.3.4:12345 hacker', ip: '203.0.113.7' }]);
+    await state.fetchStatus('main');
+    expect(warn).toHaveBeenCalledTimes(1);
+    const message = String(warn.mock.calls[0]?.[0]);
+    const rawRow = JSON.parse(
+      message.slice(message.indexOf('raw row: ') + 'raw row: '.length),
+    ) as string;
+    expect(rawRow.match(/<address>/g)).toHaveLength(2);
+    expect(rawRow).not.toContain('203.0.113.7');
+    expect(rawRow).not.toContain('1.2.3.4');
+    warn.mockRestore();
+  });
+
+  it('masks bare IPv4 in a name too — "snitch 1.2.3.4" never reaches the log unmasked', async () => {
+    // Round-3 minor: the masking regex required a `:port`, so a name carrying a bare IPv4
+    // (spliced-row fragments and crafted nicknames both do) was logged verbatim.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { state, setRows } = setup();
+    setRows([{ num: 20, name: 'quiet', ip: '203.0.113.7' }]);
+    await state.fetchStatus('main');
+    setRows([{ num: 20, name: 'snitch 1.2.3.4', ip: '203.0.113.7' }]);
+    await state.fetchStatus('main');
+    expect(warn).toHaveBeenCalledTimes(1);
+    const message = String(warn.mock.calls[0]?.[0]);
+    const rawRow = JSON.parse(
+      message.slice(message.indexOf('raw row: ') + 'raw row: '.length),
+    ) as string;
+    expect(rawRow.match(/<address>/g)).toHaveLength(2);
+    expect(rawRow).not.toContain('1.2.3.4');
+    expect(rawRow).not.toContain('203.0.113.7');
+    warn.mockRestore();
+  });
+
   it('stays quiet when a different player takes the slot', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { state, setRows } = setup();

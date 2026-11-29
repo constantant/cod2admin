@@ -22,7 +22,27 @@ export interface RconClientOptions {
   /** How long `map()`'s single attempt waits for a reply before checking `getinfo`, in ms. Default 3000. */
   mapReplyTimeoutMs?: number;
   /** Called with the raw reply and bad rows whenever a `status` table came back damaged. */
-  onDamagedStatus?: (raw: string, damagedRows: string[], attempt: number) => void;
+  onDamagedStatus?: (
+    raw: string,
+    damagedRows: string[],
+    attempt: number,
+  ) => void;
+  /**
+   * Audit hook: fires once per ACCEPTED spliced-line repair with the raw physical line and
+   * every cut that was made in it (offset into the reply + distance to the nearest print-chunk
+   * junction). Refused or damaged splits never fire it. Splits are rare and evidence-backed,
+   * so this is meant for logging/monitoring the repair machinery in the field (docs/PLAN.md
+   * §2.4) — every repaired row still has to pass `status()`'s OOB cross-validation.
+   */
+  onSplitRepaired?: (line: string, cuts: SplitRepairCut[]) => void;
+}
+
+/** One cut made when repairing a spliced `status` line (see `RconClientOptions.onSplitRepaired`). */
+export interface SplitRepairCut {
+  /** Offset of the cut into the full raw reply — `bodyJunctions`' coordinate space. */
+  cutOffset: number;
+  /** Bytes from the cut to the nearest print-chunk junction (always within tolerance). */
+  junctionDistance: number;
 }
 
 export type CvarMap = Record<string, string>;
@@ -32,6 +52,15 @@ export interface OobStatusPlayer {
   score: number;
   ping: number;
   name: string;
+  /**
+   * Client slot IMPLIED by the line's position in the `getstatus` response — the engine
+   * prints connected clients in ascending slot order but never prints the slot itself. The
+   * index equals the real slot only while occupied slots are dense from 0; a roster gap
+   * shifts every later line, so this is an approximation whose mis-matches fail safe
+   * (docs/PLAN.md §2.4). Only present when the caller parsed the line with its position
+   * (`parseOobPlayerLine(line, slot)`).
+   */
+  slot?: number;
 }
 
 /** Player entry from `rcon status` — includes IP, used for report enrichment (docs/PLAN.md §5.3). */
@@ -51,6 +80,13 @@ export interface StatusPlayer {
   port?: number;
   qport?: number;
   rate?: number;
+  /**
+   * Set only on players produced by repairing a spliced physical line (docs/PLAN.md §2.4):
+   * the newline between rows was eaten at a print-chunk boundary and the repair passed all
+   * parser gates. `RconClient#status()` cross-checks flagged players against the OOB
+   * `getstatus` query before returning them; normal rows never carry this field.
+   */
+  splitRepaired?: true;
 }
 
 export interface ServerStatus {
