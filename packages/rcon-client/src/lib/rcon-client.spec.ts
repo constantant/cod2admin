@@ -2,6 +2,7 @@ import dgram from 'node:dgram';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DumpuserReplyError, RconClient } from './rcon-client.js';
 import { encodeText } from './text-encoding.js';
+import type { StatusPlayer } from './types.js';
 import { UdpQueryTimeoutError } from './udp-transport.js';
 
 const OOB_PREFIX = Buffer.from([0xff, 0xff, 0xff, 0xff]);
@@ -86,7 +87,8 @@ describe('RconClient', () => {
 
     expect(status.cvars).toEqual({ sv_hostname: 'Test Server' });
     // The response never prints slot numbers, so the slot is implied by the line's position:
-    // ascending client slots, lowest-free assignment => index == slot on a live server.
+    // ascending client slots, so index == slot only while the roster has no gaps (a player
+    // leaving shifts every later line). status() matches by slot rank instead.
     expect(status.players).toEqual([
       { score: 5, ping: 42, name: '^1Player^7One', slot: 0 },
       { score: 0, ping: 12, name: 'PlayerTwo', slot: 1 },
@@ -452,9 +454,10 @@ describe('RconClient', () => {
     // The physical-evidence chain proven through the real transport: the engine's reply is
     // spliced where a ~1293-byte print chunk ended, i.e. exactly where two `print` datagrams
     // meet. `mergePackets` records that boundary and `status()` must repair the row with it —
-    // and the OOB cross-validation of the repaired rows (docs/PLAN.md §2.4) must pass: the
-    // mock's `getstatus` answer lists the same two players at their real slots (dense from
-    // 0, like the live server this repro came from), so both halves stay.
+    // and the OOB cross-validation of the repaired rows (docs/PLAN.md §2.4) must pass. The
+    // roster is just slots 15 and 16 — a gapped roster, as on any real server — so the
+    // mock's `getstatus` answer has only two lines: matching by slot rank (not line index)
+    // is what lets both halves stay.
     const head = [
       'map: mp_toujane',
       'num score ping guid   name            lastmsg address               qport rate',
@@ -466,14 +469,8 @@ describe('RconClient', () => {
       ' 16    31  113      0 MAXIMUS D.M.      100 46.197.101.202:28960  1345 25000';
     const spliced = `${head.join('\n')}\n${rowA} ${rowB}\n`;
     const boundary = spliced.indexOf(' 16    31');
-    // One OOB player line per slot 0..16; only slots 15 and 16 matter.
-    const oobLines = Array.from({ length: 17 }, (_, slot) =>
-      slot === 15
-        ? '59 23 "dopamine"'
-        : slot === 16
-          ? '31 113 "MAXIMUS D.M."'
-          : `${slot} 50 "Filler${slot}"`,
-    );
+    // getstatus never prints slots: one line per connected client, ascending.
+    const oobLines = ['59 23 "dopamine"', '31 113 "MAXIMUS D.M."'];
     peer = await createMockPeer((payload, respond) => {
       if (payload.startsWith('rcon secret status')) {
         // Two datagrams, body split exactly where the eaten newline was.
@@ -539,17 +536,14 @@ describe('RconClient', () => {
   describe('status() OOB cross-validation of split-repaired rows (docs/PLAN.md §2.4)', () => {
     // A crafted nickname can plant status-line garbage that passes every parser gate when
     // its cut flukes onto a print-chunk junction and the slot ordering allows it. The final
-    // gate lives here: any row tagged `splitRepaired` must be confirmed by a real OOB
-    // `getstatus` before `status()` returns it — fail-closed. Rules (tester findings C6/S4
-    // closed, C8 pinned):
-    //  - the OOB player must sit at the row's claimed slot with a plain name equal to it,
-    //    or prefix/suffix-sharing at least 4 characters (one-letter collisions like
-    //    ghost `Z` vs `Zeppelin` are worthless to the attacker);
-    //  - a flagged row duplicating a slot an untagged row of the same reply occupies is
-    //    dropped outright, even with an exact OOB name match;
-    //  - fabricated-slot ghosts (no OOB player there) are dropped;
-    //  - a long-enough attacker half at his REAL slot stays (prefix of his full real name)
-    //    so admins can still moderate him — with it the nickname-typed-IP residual.
+    // gate lives here: rows tagged `splitRepaired` leave `status()` only when the whole
+    // reply lines up with a real OOB `getstatus` — all or nothing:
+    //  - no damaged rows and no two rows on one slot (checked before any query);
+    //  - getstatus lists exactly as many players as the reply;
+    //  - the reply's rows sorted by slot pair with the OOB lines in order, every pair's
+    //    plain names equal or prefix/suffix-sharing at least 4 characters. getstatus never
+    //    prints slot numbers, so RANK (not line index) is what survives roster gaps.
+    // OOB fixtures list exactly the connected players, as the engine does.
     const head = [
       'map: mp_toujane',
       'num score ping guid   name            lastmsg address               qport rate',
@@ -563,248 +557,233 @@ describe('RconClient', () => {
     const craftedFull = 'X 9 1.2.3.4:80 7 7 5 6 7 0 Z';
     const seventh =
       '  7     8   33 777777 SeventhGuy        0 198.51.100.3:28960  1000 25000';
+    const genuinePair = `  0     5   42 111111 PlayerOne^7           0 123.45.67.89:12345    54321 25000   1     3   50 222222 PlayerTwo^7           0 123.45.67.90:12345    54322 25000`;
+    // A gapped roster {0, 3, 7, 8} with rows 7 and 8 spliced together.
+    const gapped = [
+      '  0     5   42 111111 GoodOne^7             0 123.45.67.89:12345    54321 25000',
+      '  3     2   40 333333 ThirdOne^7            0 123.45.67.93:12345    54323 25000',
+      '  7     9   44 777777 SeventhOne^7          0 123.45.67.97:12345    54327 25000   8     1   48 888888 EighthOne^7           0 123.45.67.98:12345    54328 25000',
+    ];
+    const gappedOob = [
+      '5 42 "GoodOne^7"',
+      '2 40 "ThirdOne^7"',
+      '9 44 "SeventhOne^7"',
+      '1 48 "EighthOne^7"',
+    ];
 
-    /** OOB player lines dense from slot 0, with overrides at the given slots. */
-    function oobLines(
-      count: number,
-      overrides: Record<number, string> = {},
-    ): string {
-      return Array.from(
-        { length: count },
-        (_, slot) => overrides[slot] ?? `${slot} 50 "Filler${slot}"`,
-      ).join('\n');
-    }
-
-    it('keeps a genuine splice at a real junction when OOB confirms both players', async () => {
-      const spliced = `${head.join('\n')}\n  0     5   42 111111 PlayerOne^7           0 123.45.67.89:12345    54321 25000   1     3   50 222222 PlayerTwo^7           0 123.45.67.90:12345    54322 25000\n`;
-      const boundary = spliced.indexOf('  1     3');
+    /** Mock peer: `status` in two datagrams cut at `cutAt`, `getstatus` with `oob` lines. */
+    async function serve(
+      body: string,
+      cutAt: string,
+      oob: readonly string[] | null,
+      counter?: { oob: number },
+    ): Promise<RconClient> {
+      const cut = body.indexOf(cutAt);
       peer = await createMockPeer((payload, respond) => {
         if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${spliced.slice(0, boundary)}`);
-          respond(`print\n${spliced.slice(boundary)}`);
+          respond(`print\n${body.slice(0, cut)}`);
+          respond(`print\n${body.slice(cut)}`);
         }
         if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(2, { 0: '5 42 "PlayerOne"', 1: '3 50 "PlayerTwo"' })}`,
-          );
+          if (counter) {
+            counter.oob++;
+          }
+          if (oob !== null) {
+            respond(`statusResponse\n\\sv_hostname\\Test\n${oob.join('\n')}`);
+          }
         }
       });
-      const client = new RconClient({
+      return new RconClient({
         host: '127.0.0.1',
         port: peer.port,
         password: 'secret',
+        timeoutMs: 30,
+        retries: 1,
+        retryDelayMs: 0,
         minSendIntervalMs: 0,
       });
+    }
+
+    const summary = (players: StatusPlayer[]) =>
+      players.map(({ num, name, splitRepaired }) => ({
+        num,
+        name,
+        splitRepaired,
+      }));
+
+    it('keeps a genuine splice at a real junction when OOB confirms both players', async () => {
+      const client = await serve(
+        `${head.join('\n')}\n${genuinePair}\n`,
+        '  1     3',
+        ['5 42 "PlayerOne"', '3 50 "PlayerTwo"'],
+      );
 
       const status = await client.status();
 
-      expect(
-        status.players.map(({ num, name, splitRepaired }) => ({
-          num,
-          name,
-          splitRepaired,
-        })),
-      ).toEqual([
+      expect(summary(status.players)).toEqual([
         { num: 0, name: 'PlayerOne', splitRepaired: true },
         { num: 1, name: 'PlayerTwo', splitRepaired: true },
       ]);
       expect(status.damagedRows ?? []).toEqual([]);
     });
 
-    it('crafted last-row ghost with planted junction: both halves dropped (fabricated slot has no OOB player, 1-char half fails the floor)', async () => {
+    it('keeps a genuine splice behind roster gaps: matched by slot rank, not line index', async () => {
+      // Roster {0, 3, 7, 8}: getstatus has 4 lines, so slots 7 and 8 sit at lines 2 and 3.
+      // Matching by line index would compare row 7 with EighthOne and find no line 8 —
+      // dropping both real players on every busy server.
+      const client = await serve(
+        `${head.join('\n')}\n${gapped.join('\n')}\n`,
+        '  8     1',
+        gappedOob,
+      );
+
+      const status = await client.status();
+
+      expect(summary(status.players)).toEqual([
+        { num: 0, name: 'GoodOne', splitRepaired: undefined },
+        { num: 3, name: 'ThirdOne', splitRepaired: undefined },
+        { num: 7, name: 'SeventhOne', splitRepaired: true },
+        { num: 8, name: 'EighthOne', splitRepaired: true },
+      ]);
+    });
+
+    it('drops the flagged rows when getstatus lists a different number of players (roster changed)', async () => {
+      const client = await serve(
+        `${head.join('\n')}\n${gapped.join('\n')}\n`,
+        '  8     1',
+        [...gappedOob, '0 999 "JustJoined"'],
+      );
+
+      const status = await client.status();
+
+      expect(status.players.map((player) => player.num)).toEqual([0, 3]);
+    });
+
+    it('drops the flagged rows when an intact row disagrees with its OOB line (alignment unproven)', async () => {
+      // Same count, but slot 3 is someone else in the OOB answer (left and was replaced
+      // between the two queries): the ranks can't be trusted, so no repair is accepted.
+      const client = await serve(
+        `${head.join('\n')}\n${gapped.join('\n')}\n`,
+        '  8     1',
+        [gappedOob[0], '0 50 "Stranger"', gappedOob[2], gappedOob[3]],
+      );
+
+      const status = await client.status();
+
+      expect(status.players.map((player) => player.num)).toEqual([0, 3]);
+    });
+
+    it('crafted last-row ghost with planted junction: the ghost makes the roster one row too long → all flagged dropped', async () => {
       // The table body is ONE physical line (the crafted nickname row, last in the table)
       // delivered as two datagrams whose junction sits exactly at the pseudo-cut — all three
-      // parser gates plus the slot gate pass at the parser level. Cross-validation then:
-      //  - {num:5, name:'Z'}: the OOB query knows no slot 5 → dropped. This is the ghost
-      //    wearing the self-namer's own real IP under a fabricated slot that shadowed real
-      //    players and absorbed slot-targeted kicks.
-      //  - {num:1, name:'X'}: his REAL slot, but the shared prefix with his real full name
-      //    is 1 character — below NAME_FRAGMENT_FLOOR → dropped too. An attacker wanting
-      //    the moderatable half kept needs a 4+ char head (see the head-half residual
-      //    test); dropping it here is the fail-safe direction, and an empty player list is
-      //    exactly what the ghost attempt should never produce.
-      const body = `${head.join('\n')}\n${crafted}\n`;
-      const cut = body.indexOf('5 6 7 0 Z');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(2, { 1: `0 1 "${craftedFull}"` })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+      // parser gates plus the slot gate pass. The real roster is just the attacker, so
+      // getstatus has one line against two repaired rows: the ghost at slot 5 (wearing the
+      // attacker's real IP) and the head half (wearing the IP typed into the name) both go.
+      const client = await serve(
+        `${head.join('\n')}\n${crafted}\n`,
+        '5 6 7 0 Z',
+        [`0 1 "${craftedFull}"`],
+      );
 
       const status = await client.status();
 
       expect(status.players).toEqual([]);
-      expect(status.players.some((player) => player.num === 5)).toBe(false);
-      expect(
-        status.players.some((player) => player.ip === '198.51.100.7'),
-      ).toBe(false);
     });
 
-    it('slot-gap ghost: fabricated slot 5 passes the parser slot gate but not OOB → dropped', async () => {
-      // Same attack MID-table (free slot room ahead: 1 < 5 < 7). OOB answers densely for
-      // slots 0..7 with the real players at 1 and 7: the ghost at slot 5 only ever meets a
-      // stranger's entry there → dropped. The 1-character head half 'X' drops too (floor),
-      // leaving only the untouched SeventhGuy row.
-      const body = `${head.join('\n')}\n${crafted}\n${seventh}\n`;
-      const cut = body.indexOf('5 6 7 0 Z');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(8, { 1: `0 1 "${craftedFull}"`, 7: '8 33 "SeventhGuy"' })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+    it('slot-gap ghost mid-table: fabricated slot 5 passes the parser slot gate but not the roster count → dropped', async () => {
+      const client = await serve(
+        `${head.join('\n')}\n${crafted}\n${seventh}\n`,
+        '5 6 7 0 Z',
+        [`0 1 "${craftedFull}"`, '8 33 "SeventhGuy"'],
+      );
 
       const status = await client.status();
 
-      expect(
-        status.players.map(({ num, name, splitRepaired }) => ({
-          num,
-          name,
-          splitRepaired,
-        })),
-      ).toEqual([{ num: 7, name: 'SeventhGuy', splitRepaired: undefined }]);
-      expect(status.players.some((player) => player.num === 5)).toBe(false);
+      expect(summary(status.players)).toEqual([
+        { num: 7, name: 'SeventhGuy', splitRepaired: undefined },
+      ]);
       expect(
         status.players.some((player) => player.ip === '198.51.100.7'),
       ).toBe(false);
     });
 
-    it('exact-name copy ghost (C6): passes OOB exactly, dies to the duplicate-slot rule', async () => {
-      // C6: the crafted line splits into {1,'Loud',attacker-typed IP} + {7,'SeventhGuy',
-      // attacker's own IP} — the ghost copies a visible innocent player's EXACT name and
-      // claims his slot. The parser lets the split through because the physical next line is
-      // unparseable (no slot comparator), and OOB even CONFIRMS slot 7 as 'SeventhGuy' —
-      // so confirmation alone was bypassable. The duplicate-slot rule closes it: a flagged
-      // row squatting on slot 7 while SeventhGuy's own untagged row parsed from its own
-      // physical line is fabricated, period. Only one slot-7 row remains: the real one with
-      // the real IP.
+    it('exact-name copy ghost (C6) with a blank comparator line: two rows on slot 7 → all flagged dropped, no query', async () => {
+      // The crafted line splits into {1,'Loud',attacker-typed IP} + {7,'SeventhGuy',
+      // attacker's own IP}, copying a visible player's EXACT name and slot. A blank line
+      // after it leaves the parser's slot gate nothing to compare against. Two rows on slot
+      // 7 prove one is fabricated: every flagged row goes — the loud head half with the
+      // typed IP too — and only the real SeventhGuy row remains.
       const copyRow =
         '  1    0    1      0 Loud 9 203.0.113.9:80 7 7 7 7 0 0 SeventhGuy 10 198.51.100.7:28960  6573 25000';
-      const copyFull = 'Loud 9 203.0.113.9:80 7 7 7 7 0 0 SeventhGuy';
-      const body = `${head.join('\n')}\n${copyRow}\ngarbage line that does not parse as a row\n${seventh}\n`;
-      const cut = body.indexOf('7 7 0 0 SeventhGuy');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(8, { 1: `0 1 "${copyFull}"`, 7: '8 33 "SeventhGuy"' })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+      const counter = { oob: 0 };
+      const client = await serve(
+        `${head.join('\n')}\n${copyRow}\n\n${seventh}\n`,
+        '7 7 0 0 SeventhGuy',
+        [],
+        counter,
+      );
 
       const status = await client.status();
 
-      const slot7 = status.players.filter((player) => player.num === 7);
-      expect(slot7).toHaveLength(1);
-      expect(slot7[0]).toMatchObject({
+      expect(status.players).toHaveLength(1);
+      expect(status.players[0]).toMatchObject({
+        num: 7,
         name: 'SeventhGuy',
         ip: '198.51.100.3', // the REAL SeventhGuy row only
       });
-      expect(slot7[0]?.splitRepaired).toBeUndefined();
-      expect(
-        status.players.some((player) => player.ip === '198.51.100.7'),
-      ).toBe(false); // the ghost wearing the attacker's IP never arrives
-      // The loud half is untouched by the duplicate rule (slot 1 has no intact duplicate) and
-      // passes OOB with a 4-char prefix — the moderatable survivor.
-      expect(
-        status.players.map(({ num, name }) => ({ num, name })),
-      ).toContainEqual({ num: 1, name: 'Loud' });
-      expect(status.damagedRows ?? []).toHaveLength(1); // the unparseable comparator line
+      expect(status.players[0]?.splitRepaired).toBeUndefined();
+      expect(counter.oob).toBe(0);
     });
 
-    it('short-prefix collision (S4): ghost `Z` vs OOB `Zeppelin` at slot 5 → dropped', async () => {
-      // S4: an attacker who picks a fabricated slot where a real player sits could formerly
-      // win with a one-letter ghost name prefixing that player's name. The 4-character
-      // floor makes such collisions worthless: 'Z' vs 'Zeppelin' does not match.
-      const body = `${head.join('\n')}\n${crafted}\n${seventh}\n`;
-      const cut = body.indexOf('5 6 7 0 Z');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(8, { 1: `0 1 "${craftedFull}"`, 5: '9 44 "Zeppelin"', 7: '8 33 "SeventhGuy"' })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+    it('exact-name copy ghost (C6) behind an unparseable comparator line: damaged reply → all flagged dropped, no query', async () => {
+      const copyRow =
+        '  1    0    1      0 Loud 9 203.0.113.9:80 7 7 7 7 0 0 SeventhGuy 10 198.51.100.7:28960  6573 25000';
+      const counter = { oob: 0 };
+      const client = await serve(
+        `${head.join('\n')}\n${copyRow}\ngarbage line that does not parse as a row\n${seventh}\n`,
+        '7 7 0 0 SeventhGuy',
+        [],
+        counter,
+      );
+
+      const status = await client.status();
+
+      expect(status.players.map(({ num, ip }) => ({ num, ip }))).toEqual([
+        { num: 7, ip: '198.51.100.3' },
+      ]);
+      expect(status.damagedRows ?? []).toHaveLength(1);
+      expect(counter.oob).toBe(0);
+    });
+
+    it('short-prefix collision (S4): even with the count lining up, ghost `Z` vs OOB `Zeppelin` fails the floor → dropped', async () => {
+      // Defence in depth: suppose the count matches anyway (a real Zeppelin whose own row is
+      // missing from the reply). 'Z' vs 'Zeppelin' and 'X' vs the attacker's full name share
+      // under 4 characters, so the alignment fails and every flagged row goes.
+      const client = await serve(
+        `${head.join('\n')}\n${crafted}\n${seventh}\n`,
+        '5 6 7 0 Z',
+        [`0 1 "${craftedFull}"`, '9 44 "Zeppelin"', '8 33 "SeventhGuy"'],
+      );
 
       const status = await client.status();
 
       expect(status.players.map((player) => player.num)).toEqual([7]);
-      expect(status.players.some((player) => player.num === 5)).toBe(false);
-      expect(
-        status.players.some((player) => player.ip === '198.51.100.7'),
-      ).toBe(false);
     });
 
-    it('deliberate ≥4-char collision (`Zepp` vs `Zeppelin` at the claimed slot) survives — documented residual', async () => {
-      // CHARATERIZATION, NOT ENDORSEMENT: with a real Zeppelin at slot 5 and an attacker who
-      // reads the scoreboard, a ghost named `Zepp` clears the prefix floor and passes the
-      // OOB check — the surviving bypass class documented in docs/PLAN.md §2.4 (residual 2).
-      // Damage is bounded: the ghost wears the attacker's OWN row-tail IP, and the
-      // onSplitRepaired audit log records the repair.
+    it('join race: a ≥4-char ghost survives only if a matching real player connects between the two queries — documented residual', async () => {
+      // CHARACTERIZATION, NOT ENDORSEMENT (docs/PLAN.md §2.4): getstatus is answered after
+      // `status`, and here a real `Zeppelin` connected in between, landing at the ghost's
+      // rank. The count matches and `Zepp` clears the floor, so the ghost passes, wearing
+      // the attacker's OWN row-tail IP. Needs millisecond timing the attacker doesn't
+      // control; the onSplitRepaired audit log records the repair.
       const zeppRow =
         '  1    0    1      0 Loud 9 203.0.113.9:80 7 7 5 6 7 0 Zepp 10 198.51.100.7:28960  6573 25000';
       const zeppFull = 'Loud 9 203.0.113.9:80 7 7 5 6 7 0 Zepp';
-      const body = `${head.join('\n')}\n${zeppRow}\n`;
-      const cut = body.indexOf('5 6 7 0 Zepp');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(6, { 1: `0 1 "${zeppFull}"`, 5: '9 44 "Zeppelin"' })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+      const client = await serve(
+        `${head.join('\n')}\n${zeppRow}\n`,
+        '5 6 7 0 Zepp',
+        [`0 1 "${zeppFull}"`, '9 44 "Zeppelin"'],
+      );
 
       const status = await client.status();
 
@@ -813,82 +792,44 @@ describe('RconClient', () => {
       ).toContainEqual({ num: 5, name: 'Zepp' });
     });
 
-    it('head half with a ≥4-char prefix survives wearing the nickname-typed IP — documented residual', async () => {
-      // CHARACTERIZATION, NOT ENDORSEMENT: 'Loud' is a 4-character prefix of the attacker's
-      // real full name, so the head half passes OOB at his own real slot — carrying the
-      // IP typed into the nickname (203.0.113.9 here, possibly a third party's). This is
-      // residual 3 of docs/PLAN.md §2.4: kept deliberately so admins still see the loud
-      // attacker at his real slot; the audit hook records every such repair.
+    it('head half carrying a nickname-typed IP no longer survives: its ghost tail breaks the roster count', async () => {
+      // Formerly residual 3: 'Loud' is a 4-char prefix of the attacker's full name and
+      // passed alone. Now the ghost tail at slot 5 makes two rows against one OOB line,
+      // and the halves stand or fall together.
       const loudRow =
         '  1    0    1      0 Loud 9 203.0.113.9:80 7 7 5 6 7 0 Z 10 198.51.100.7:28960  6573 25000';
       const loudFull = 'Loud 9 203.0.113.9:80 7 7 5 6 7 0 Z';
-      const body = `${head.join('\n')}\n${loudRow}\n`;
-      const cut = body.indexOf('5 6 7 0 Z');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(2, { 1: `0 1 "${loudFull}"` })}`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+      const client = await serve(
+        `${head.join('\n')}\n${loudRow}\n`,
+        '5 6 7 0 Z',
+        [`0 1 "${loudFull}"`],
+      );
 
       const status = await client.status();
 
-      expect(status.players).toHaveLength(1);
-      expect(status.players[0]).toMatchObject({
-        num: 1,
-        name: 'Loud',
-        ip: '203.0.113.9', // the typed IP — the residual this gate cannot see (OOB has no IPs)
-        splitRepaired: true,
-      });
+      expect(status.players).toEqual([]);
     });
 
-    it('index-implied-slot shift under an OOB roster gap (C8) can admit a ghost — documented residual', async () => {
-      // CHARACTERIZATION, NOT ENDORSEMENT (residual 1 of docs/PLAN.md §2.4): the getstatus
-      // response never prints slot numbers, so with a gapped roster {0,1,3} the line
-      // IMPLIED-slot alignment shifts — line index 2 is ThirdGuy (real slot 3), and a ghost
-      // claiming slot 2 with name `Thir` (4 chars, clearing the floor) collides with it and
-      // survives. Engine-dependent: on a dense roster the shift cannot happen, and when it
-      // does it drops real flagged rows far more often than it admits ghosts.
+    it('a ghost in a roster gap (C8) no longer collides with a shifted OOB line', async () => {
+      // Formerly residual 1: roster {0, 1, 3}, a ghost claiming free slot 2 named `Thir`.
+      // Line-index matching paired it with ThirdGuy (line 2); with the full roster in view
+      // the reply has 4 rows against 3 OOB lines → every flagged row dropped.
       const thirdRow =
         '  1    0    1      0 Loud 9 203.0.113.9:80 7 7 2 3 4 0 Thir 10 198.51.100.7:28960  6573 25000';
       const thirdFull = 'Loud 9 203.0.113.9:80 7 7 2 3 4 0 Thir';
-      const body = `${head.join('\n')}\n${thirdRow}\n`;
-      const cut = body.indexOf('2 3 4 0 Thir');
-      peer = await createMockPeer((payload, respond) => {
-        if (payload.startsWith('rcon secret status')) {
-          respond(`print\n${body.slice(0, cut)}`);
-          respond(`print\n${body.slice(cut)}`);
-        }
-        if (payload === 'getstatus') {
-          // Real roster {0, 1, 3}: three lines, so ThirdGuy's IMPLIED slot is 2.
-          respond(
-            `statusResponse\n\\sv_hostname\\Test\n4 55 "Ace"\n0 1 "${thirdFull}"\n3 33 "ThirdGuy"`,
-          );
-        }
-      });
-      const client = new RconClient({
-        host: '127.0.0.1',
-        port: peer.port,
-        password: 'secret',
-        minSendIntervalMs: 0,
-      });
+      const ace =
+        '  0     4   55 101010 Ace               0 198.51.100.1:28960  1001 25000';
+      const thirdGuy =
+        '  3     3   33 303030 ThirdGuy          0 198.51.100.4:28960  1003 25000';
+      const client = await serve(
+        `${head.join('\n')}\n${ace}\n${thirdRow}\n${thirdGuy}\n`,
+        '2 3 4 0 Thir',
+        ['4 55 "Ace"', `0 1 "${thirdFull}"`, '3 33 "ThirdGuy"'],
+      );
 
       const status = await client.status();
 
-      expect(
-        status.players.map(({ num, name }) => ({ num, name })),
-      ).toContainEqual({ num: 2, name: 'Thir' });
+      expect(status.players.map((player) => player.num)).toEqual([0, 3]);
     });
 
     it('genuine three-way repair keeps all three rows: no untagged duplicate, floor never bites', async () => {
@@ -907,7 +848,7 @@ describe('RconClient', () => {
         }
         if (payload === 'getstatus') {
           respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(3, { 0: '5 42 "PlayerOne"', 1: '3 50 "PlayerTwo"', 2: '7 60 "PlayerThree"' })}`,
+            `statusResponse\n\\sv_hostname\\Test\n5 42 "PlayerOne"\n3 50 "PlayerTwo"\n7 60 "PlayerThree"`,
           );
         }
       });
@@ -1001,7 +942,7 @@ describe('RconClient', () => {
         }
         if (payload === 'getstatus') {
           oobQueries++;
-          respond(`statusResponse\n\\sv_hostname\\Test\n${oobLines(1)}`);
+          respond(`statusResponse\n\\sv_hostname\\Test\n5 42 "GoodOne"`);
         }
       });
       const client = new RconClient({
@@ -1030,7 +971,7 @@ describe('RconClient', () => {
         }
         if (payload === 'getstatus') {
           respond(
-            `statusResponse\n\\sv_hostname\\Test\n${oobLines(2, { 0: '5 42 "PlayerOne"', 1: '3 50 "PlayerTwo"' })}`,
+            `statusResponse\n\\sv_hostname\\Test\n5 42 "PlayerOne"\n3 50 "PlayerTwo"`,
           );
         }
       });

@@ -191,38 +191,30 @@ dedicated servers:
     the nickname controls can forge (zero extra queries when nothing is tagged; the
     parse-level audit hook `onSplitRepaired` fires on every accepted repair — per parse,
     so re-queries repeat the log, known informational noise — and the gateway records the
-    masked line and every cut). The OOB response never prints slot numbers, so confirmation
-    runs against the slot IMPLIED by the line order: a tagged row survives only if the
-    player there has a matching plain display name — equal, or one being a prefix/suffix of
-    the other at least 4 characters long — and any tagged row squatting on a slot another
-    row of the same reply parsed into intact and untagged is dropped outright (a genuine
-    repair can never duplicate the slot its own physical line occupied). A ghost at a
-    fabricated slot finds nobody there and is dropped; a long-enough half of the attacker's
-    own stays at his real slot (his half-name is a long enough prefix of his real full
-    name) so admins can still see and moderate the loud attacker. If the OOB query fails or
-    times out, EVERY tagged player is dropped — fail-closed: one transient display miss
-    under OOB packet loss is acceptable, a ghost ban is not. Two bypasses the first cut of
-    this gate had are now closed (tester findings, 2026-11-29): copying an innocent
-    player's EXACT name — the copy passed OOB at that player's slot and survived as a
-    duplicate of the real row wearing a different IP (the duplicate-slot rule kills it,
-    while the victim's own intact row is in the same reply) — and short-prefix collisions
-    like ghost `Z` vs `Zeppelin` (the 4-character floor kills them; genuine halves carry
-    full real names and never needed less). What still gets
-    through, honestly: an index-implied-slot false match under OOB roster gaps — the
-    line-index-to-slot alignment shifts and a ghost can collide with the shifted line
-    (engine-dependent; the shift drops real tagged rows more often than it admits ghosts);
-    a ghost at a slot an innocent player really occupies, but only when that player's name
-    also clears the 4-character floor against the ghost's crafted name — a deliberate
-    collision aimed at a shared 4+ character prefix — or a ghost whose name EQUALS the
-    innocent player's plain name exactly when the victim's own row is damaged out of the
-    same reply (the equality path in `splitNameMatches` has no floor: ghost `Bob` passes
-    against a real `Bob` at that slot); and the surviving head half at the
-    attacker's own visible slot can carry an IP typed into the nickname (possibly a third
-    party's) — the audit log is the compensating control. The planned hardening of the
-    index-implied-slot residual has the gateway suppress or re-verify the `ip` field of
-    `splitRepaired` rows in ban-targeting paths (moderation actions keyed on the row's
-    slot/name remain safe); it is deliberately deferred to a follow-up change so as not
-    to destabilize moderation traffic now. Since genuine splices are
+    masked line and every cut). The repairs are accepted only when the whole reply lines up with the
+    OOB answer, all or nothing: the reply has no damaged rows and no two rows on one slot
+    (checked before the query — a tagged row squatting on another row's slot is fabricated
+    even with an exact copy of that player's name), `getstatus` lists exactly as many
+    players as the reply holds, and pairing the reply's rows sorted by slot with the OOB
+    lines in order, every pair's plain display names are equal or one is a prefix/suffix of
+    the other at least 4 characters long. Intact rows are checked too: they prove the
+    alignment, so a roster change between the two queries also fails it. The pairing is by
+    RANK, not line index: the OOB response never prints slot numbers, and on a real server
+    the occupied slots have gaps, so line index ≠ slot — matching by index (the first cut of
+    this gate, 2026-11-29) dropped every genuine repair behind a gap, i.e. nearly always on
+    the production server. The `status` reply itself lists every occupied slot, so a row's
+    rank among them is its OOB line. If any rule fails, or the OOB query fails or times out,
+    EVERY tagged player is dropped (the halves of one splice stand or fall together) —
+    fail-closed: one transient display miss is acceptable, a ghost ban is not. A ghost at a
+    fabricated slot makes the reply one row longer than the OOB list, so it takes every
+    tagged row with it — including the attacker's head half that could carry an IP typed
+    into the nickname, and the gap collisions and exact-name copies the index-based version
+    let through. What still gets through, honestly: OOB carries no IPs, so a ghost can pass
+    only if a real player connects between `status` and `getstatus` (milliseconds apart) at
+    the ghost's rank with a name that clears the 4-character floor against the ghost's — a
+    timing window the attacker doesn't control; the audit log is the compensating control.
+    The gateway-side follow-up (suppress or re-verify the `ip` field of `splitRepaired`
+    rows in ban-targeting paths) stays open as defence in depth for that race. Since genuine splices are
     a deterministic print-boundary artifact, re-querying often returns the same broken
     bytes, so
     `RconClient#status()` keeps the attempt with the fewest damaged rows (first attempt wins

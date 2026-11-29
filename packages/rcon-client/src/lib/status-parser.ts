@@ -317,9 +317,10 @@ const PRINT_CHUNK_CUT_TOLERANCE_BYTES = 16;
  * happens to land within tolerance of a real chunk junction (a few percent of snapshots on a
  * busy server) AND the fabricated slot ordering happens to allow it — the head half then wears
  * the IP written in the name. `RconClient#status()` closes most of the gap afterwards by
- * cross-validating every split-repaired row against the OOB `getstatus` query (implied
- * slots, a duplicate-slot rule and a prefix floor): a fabricated-slot ghost finds no OOB
- * player there and is dropped. What survives is documented at that call site.
+ * cross-validating every split-repaired row against the OOB `getstatus` query: the whole
+ * roster must line up with it (same player count, names agreeing slot rank by slot rank),
+ * so a fabricated-slot ghost makes the roster one row too long and every flagged row is
+ * dropped. What survives is documented at that call site.
  *
  * Returns `{parts: [line], cuts: []}` when the line is not a splice (parse it as-is), the
  * separate row texts plus their cuts when every gate checks out, and null when the line looks

@@ -307,37 +307,40 @@ export class RconClient {
   }
 
   /**
-   * OOB cross-validation of split-repaired rows — the gate that closes most of the residual
-   * the parser's four gates leave open (docs/PLAN.md §2.4). A crafted nickname can plant
-   * status-line garbage whose embedded cut lands within ±16 bytes of a real print-chunk
-   * junction (a few percent of snapshots on a busy server, recurring within minutes) and
-   * whose fabricated slot ordering happens to pass — producing rows that never existed, one
-   * of them possibly wearing an attacker-typed IP. So whenever the kept reply contains any
-   * row tagged `splitRepaired`, ask the server itself: one extra OOB `getstatus` (its own
-   * retried query — real names, slots implied by line order, nothing the attacker
-   * controls). Every flagged row must find an OOB player at the same IMPLIED slot with a
-   * compatible plain name: equal, or one a prefix/suffix of the other at least
-   * `NAME_FRAGMENT_FLOOR` characters. Rows that don't — above all ghosts at fabricated
-   * slots, where no OOB player exists — are dropped. Genuine two-row splices pass exactly:
-   * both halves are complete real rows. A long-enough attacker half at his real slot stays
-   * (his half-name is a prefix/suffix of his real full name) so admins can still see and
-   * moderate the loud attacker.
+   * OOB cross-validation of split-repaired rows (docs/PLAN.md §2.4). A crafted nickname can
+   * plant status-line garbage whose embedded cut lands within ±16 bytes of a real print-chunk
+   * junction and whose fabricated slot ordering happens to pass the parser — producing rows
+   * that never existed, one of them possibly wearing an attacker-typed IP. So whenever the
+   * kept reply contains any row tagged `splitRepaired`, ask the server itself with one extra
+   * OOB `getstatus` (real names, nothing the attacker controls) and accept the repairs only
+   * when the two rosters agree COMPLETELY:
    *
-   * Fail-closed: if `getStatus()` throws or times out, EVERY flagged player is dropped — an
-   * unverified split must never leave this client. One real player missing from one display
-   * under OOB packet loss is acceptable; a ghost ban is not. Unflagged rows are never
-   * touched, and when nothing is flagged this issues zero extra queries.
+   *  - the `status` reply has no damaged rows (otherwise its roster is incomplete and can't
+   *    be lined up — checked before the query, so it costs nothing);
+   *  - no two rows of the reply claim the same slot (a flagged row squatting on a slot is
+   *    fabricated even when its name is an exact copy, tester finding C6);
+   *  - `getstatus` lists exactly as many players as the reply holds — a ghost at a made-up
+   *    slot adds a row OOB doesn't have;
+   *  - and, pairing the reply's rows sorted by slot with the OOB lines in order, every pair
+   *    agrees on the plain name (equal, or prefix/suffix sharing at least
+   *    `NAME_FRAGMENT_FLOOR` characters). Intact rows are checked too: they prove the
+   *    alignment, so a roster change between the two queries also fails the check.
    *
-   * Accepted residuals (documented honestly, docs/PLAN.md §2.4): (1) index-implied-slot
-   * false matches — the OOB response never prints slot numbers, so a roster gap shifts the
-   * line-index-to-slot alignment and a ghost can collide with the shifted line
-   * (engine-dependent; the shift drops real flagged rows more often than it admits ghosts);
-   * (2) a ghost at a slot an innocent player really occupies passes IF that player's plain
-   * name also clears the prefix floor against the ghost's crafted name — a deliberate
-   * collision aimed at a shared 4+ character prefix; (3) the crafted head half at the
-   * attacker's own real slot passes (his half-name is a long enough prefix of his own full
-   * name) and can carry an IP typed into the nickname. The `onSplitRepaired` audit hook
-   * flags every accepted repair as a compensating control.
+   * Why rank and not line index: `getstatus` prints one line per connected client in
+   * ascending slot order but never prints the slot number. On a real server the occupied
+   * slots have gaps (players leave), so line index ≠ slot — matching by index would drop
+   * every genuine repair behind a gap. The `status` reply itself lists every occupied slot,
+   * so a row's rank among them IS its OOB line.
+   *
+   * All or nothing: if any rule fails — or `getStatus()` throws or times out — EVERY flagged
+   * player is dropped (the halves of one splice stand or fall together), unflagged rows are
+   * never touched. One real player missing from one display is acceptable; a ghost ban is
+   * not. When nothing is flagged this issues zero extra queries.
+   *
+   * What remains (docs/PLAN.md §2.4): OOB has no IPs, so a ghost that slips through would
+   * need a real player to connect between the two queries at the matching rank with a
+   * name clearing the floor against the ghost's — a timing window of milliseconds. The
+   * `onSplitRepaired` audit hook records every accepted repair as a compensating control.
    */
   private async crossValidateSplitRepaired(
     status: ServerStatus,
@@ -345,44 +348,33 @@ export class RconClient {
     if (!status.players.some((player) => player.splitRepaired)) {
       return status; // no repaired splits in the kept reply: zero extra queries
     }
+    const dropFlagged = (): ServerStatus => ({
+      ...status,
+      players: status.players.filter((player) => !player.splitRepaired),
+    });
+    if (status.damagedRows?.length) {
+      return dropFlagged(); // incomplete roster: can't be lined up with getstatus
+    }
+    const slots = new Set(status.players.map((player) => player.num));
+    if (slots.size !== status.players.length) {
+      return dropFlagged(); // two rows on one slot: one of them is fabricated
+    }
     let oobPlayers: OobStatusPlayer[];
     try {
       oobPlayers = (await this.getStatus()).players;
     } catch {
-      // Fail closed: unverified splits do not leave the client.
-      return {
-        ...status,
-        players: status.players.filter((player) => !player.splitRepaired),
-      };
+      return dropFlagged(); // fail closed: unverified splits do not leave the client
     }
-    // Duplicate-slot drop: a genuine repair can never produce a row squatting on a slot
-    // another row of the SAME reply parsed intact and untagged — the split's physical line
-    // IS that slot's row. A flagged duplicate is therefore fabricated even when the OOB
-    // check passes, which it otherwise can: copying a visible player's EXACT name is
-    // attacker-cheap (tester finding C6) and would leave two rows for one slot, the fake
-    // one wearing a different IP.
-    const intactSlots = new Set(
-      status.players
-        .filter((player) => !player.splitRepaired)
-        .map((player) => player.num),
-    );
-    const kept = status.players.filter((player) => {
-      if (!player.splitRepaired) {
-        return true;
-      }
-      if (intactSlots.has(player.num)) {
-        return false;
-      }
+    if (oobPlayers.length !== status.players.length) {
+      return dropFlagged(); // a ghost row, or the roster changed between the queries
+    }
+    const bySlot = [...status.players].sort((a, b) => a.num - b.num);
+    const aligned = bySlot.every((player, rank) => {
       const name = plainDisplayName(player.name);
-      return oobPlayers.some(
-        (oob) =>
-          oob.slot === player.num &&
-          splitNameMatches(name, plainDisplayName(oob.name)),
-      );
+      const oobName = plainDisplayName(oobPlayers[rank]?.name ?? '');
+      return name === oobName || splitNameMatches(name, oobName);
     });
-    return kept.length === status.players.length
-      ? status
-      : { ...status, players: kept };
+    return aligned ? status : dropFlagged();
   }
 
   /**
