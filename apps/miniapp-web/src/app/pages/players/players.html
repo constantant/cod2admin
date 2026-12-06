@@ -70,12 +70,50 @@
       <mat-button-toggle value="name">{{ 'Name' | t }}</mat-button-toggle>
       <mat-button-toggle value="num">#</mat-button-toggle>
     </mat-button-toggle-group>
+    @if (canAct() && !selecting()) {
+    <button mat-button (click)="startSelecting()">
+      <c2a-icon name="check" /> {{ 'Select' | t }}
+    </button>
+    }
   </div>
+
+  @if (selecting()) {
+  <div class="selection card">
+    <mat-checkbox
+      [checked]="allShownSelected()"
+      [indeterminate]="selected().length > 0 && !allShownSelected()"
+      (change)="toggleAllShown()"
+      [aria-label]="'Select all' | t"
+    />
+    <span>{{ selected().length }} {{ 'selected' | t }}</span>
+    <span class="spacer"></span>
+    <button mat-button (click)="stopSelecting()">{{ 'Cancel' | t }}</button>
+    <button
+      mat-flat-button
+      [disabled]="selected().length === 0"
+      (click)="actOnSelected()"
+    >
+      {{ 'Act…' | t }}
+    </button>
+  </div>
+  }
 
   <ul class="players">
     @for (player of players(); track player.num) {
     <li>
-      <button class="player" (click)="openPlayer(player)">
+      <button
+        class="player"
+        [class.picked]="selecting() && isSelected(player)"
+        [attr.aria-pressed]="selecting() ? isSelected(player) : null"
+        (click)="rowClick(player)"
+      >
+        @if (selecting()) {
+        <span class="tick" aria-hidden="true">
+          @if (isSelected(player)) {
+          <c2a-icon name="check" />
+          }
+        </span>
+        }
         <span class="num">{{ player.num }}</span>
         <span class="known-slot">
           @switch (player.known) { @case ('known') {

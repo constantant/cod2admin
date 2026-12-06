@@ -403,6 +403,14 @@ export const RU_TEXT: Readonly<Record<string, string>> = {
   'Most players have no GUID (GUID 0), so most bans are IP bans.':
     'У большинства игроков нет GUID (GUID 0), поэтому почти все баны идут по IP.',
   selected: 'выбрано',
+  // Bulk actions on the player list
+  'Select all': 'Выбрать всех',
+  'Act…': 'Действие…',
+  Done: 'Готово',
+  "These didn't go through:": 'Не получилось:',
+  'Each player gets it privately.': 'Каждый игрок получит его лично.',
+  'Permanent bans, on every server: by GUID, or by IP for players without one. You can lift them later from Bans.':
+    'Постоянные баны на всех серверах: по GUID, а у кого его нет — по IP. Снять их можно потом в разделе «Баны».',
   Unban: 'Разбанить',
   Actions: 'Действия',
   'Edit reason or expiry': 'Изменить причину или срок',
@@ -890,6 +898,10 @@ export const RU_PATTERNS: readonly [RegExp, (...groups: string[]) => string][] =
     [/^expires in (.+)$/, (span) => `истекает через ${ruSpan(span)}`],
     [/^(\d+) players$/, players],
     [/^(\d+) open$/, (count) => `открытых: ${count}`],
+    [
+      /^(.+): (\d+) of (\d+) done\.$/,
+      (action, done, total) => `${action}: выполнено ${done} из ${total}.`,
+    ],
     [/^(.+): done\.$/, (title) => `${title}: готово.`],
     [
       /^(.+) needs a confirmation\.$/,
@@ -912,6 +924,7 @@ export const RU_PATTERNS: readonly [RegExp, (...groups: string[]) => string][] =
     ],
 
     // Confirmations
+    [/^Ban (\d+) players\?$/, (count) => `Забанить игроков: ${count}?`],
     [/^Ban (.+)\?$/, (name) => `Забанить ${name}?`],
     [/^Unban (\d+) players\?$/, (count) => `Разбанить игроков: ${count}?`],
     [/^Unban (.+)\?$/, (target) => `Разбанить ${target}?`],

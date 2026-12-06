@@ -1,0 +1,108 @@
+<div class="head">
+  <div class="name">{{ players.length + ' players' | t }}</div>
+  <div class="muted names">
+    @for (player of players; track player.num) {
+    <span class="who"><c2a-game-name [name]="player.name" /></span>
+    }
+  </div>
+</div>
+
+@switch (mode()) { @case ('menu') {
+<div class="actions">
+  @if (session.can('kick')) {
+  <button mat-stroked-button (click)="open('kick')">
+    <c2a-icon name="kick" /> {{ 'Kick' | t }}
+  </button>
+  } @if (session.can('tempban')) {
+  <button mat-stroked-button (click)="open('tempban')">
+    <c2a-icon name="timer" /> {{ 'Temp ban' | t }}
+  </button>
+  } @if (session.serverInfo()?.chat && session.can('mute')) {
+  <button mat-stroked-button (click)="open('mute')">
+    <c2a-icon name="mute" /> {{ 'Mute' | t }}
+  </button>
+  } @if (session.can('say')) {
+  <button mat-stroked-button (click)="open('tell')">
+    <c2a-icon name="whisper" /> {{ 'Message' | t }}
+  </button>
+  } @if (session.can('ban')) {
+  <button mat-stroked-button class="danger" (click)="open('ban')">
+    <c2a-icon name="block" /> {{ 'Ban' | t }}
+  </button>
+  }
+</div>
+} @case ('result') {
+<p>{{ 'These didn\'t go through:' | t }}</p>
+<ul class="failures">
+  @for (failure of failures(); track failure.player.num) {
+  <li>
+    <strong>{{ displayName(failure.player) }}</strong>
+    <span class="muted small">{{ failure.message }}</span>
+  </li>
+  }
+</ul>
+<div class="buttons">
+  <button mat-flat-button (click)="close()">{{ 'Done' | t }}</button>
+</div>
+} @default { @if (mode() === 'tell') {
+<mat-form-field class="full-width" subscriptSizing="dynamic">
+  <mat-label>{{ 'Private message' | t }}</mat-label>
+  <input
+    matInput
+    [(ngModel)]="message"
+    maxlength="120"
+    [readonly]="busy()"
+    (keyup.enter)="submit()"
+  />
+</mat-form-field>
+<p class="muted small">{{ 'Each player gets it privately.' | t }}</p>
+} @else { @if (mode() === 'mute') {
+<p class="muted small">
+  {{ "The game can't block chat, so their messages still appear. The first gets
+  them a private warning, each one after that a kick. Applies on every server
+  whose chat the bot can read." | t }}
+</p>
+} @if (mode() === 'tempban' || mode() === 'mute') {
+<mat-chip-listbox
+  [attr.aria-label]="'Duration' | t"
+  [value]="duration()"
+  (change)="duration.set($event.value)"
+  [disabled]="busy()"
+  required
+>
+  @for (minutes of presets().durations; track minutes) {
+  <mat-chip-option [value]="minutes"
+    >{{ durationLabel(minutes) }}</mat-chip-option
+  >
+  } @if (mode() === 'mute') {
+  <mat-chip-option [value]="0">{{ 'Until lifted' | t }}</mat-chip-option>
+  }
+</mat-chip-listbox>
+}
+<mat-form-field class="full-width" subscriptSizing="dynamic">
+  <mat-label>{{ 'Reason (optional)' | t }}</mat-label>
+  <input matInput [(ngModel)]="reason" maxlength="100" [readonly]="busy()" />
+</mat-form-field>
+@if (presets().reasons.length > 0) {
+<mat-chip-set class="reasons" [attr.aria-label]="'Common reasons' | t">
+  @for (preset of presets().reasons; track preset) {
+  <mat-chip (click)="reason.set(preset)">{{ preset }}</mat-chip>
+  }
+</mat-chip-set>
+} } @if (busy()) {
+<mat-progress-bar class="run" mode="determinate" [value]="progress()" />
+}
+<div class="buttons">
+  <button mat-button [disabled]="busy()" (click)="open('menu')">
+    {{ 'Back' | t }}
+  </button>
+  <button
+    mat-flat-button
+    [class.danger-fill]="mode() === 'ban'"
+    [disabled]="busy() || (mode() === 'tell' && !message().trim())"
+    (click)="submit()"
+  >
+    {{ label($any(mode())) | t }} · {{ players.length }}
+  </button>
+</div>
+} }

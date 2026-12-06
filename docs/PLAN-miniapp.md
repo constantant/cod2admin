@@ -1,7 +1,7 @@
 # CoD2 Admin — Telegram Mini App Server Manager
 
 Status: Phases M1–M5 and the installer HTTPS step implemented (M5: 2026-11-03, see §0) ·
-Owner: kk · Last updated: 2026-11-18
+Owner: kk · Last updated: 2026-12-06
 
 See also `docs/PLAN-custom-functions.md` — owner-defined custom commands and settings for mods
 (planned, not implemented).
@@ -297,6 +297,14 @@ other, and both write to the same audit log (tagged by `source`, §8).
 - One-tap kick / ban / unban / tempban per player row, reusing the exact same gateway logic the
   chat bot's inline buttons already call (PLAN.md §5, §6) — same GUID-0/IP-fallback handling
   (PLAN.md §2.4, §5.6), same in-game broadcast on action (PLAN.md §5 step 6).
+- Bulk actions (2026-12-06): **Select** on the player list ticks rows (a "select all" box covers
+  whatever the filter shows), and **Act…** opens a sheet with kick, temp ban, mute, private message
+  and ban for all of them, with the same presets and permission checks as one player's sheet; ban
+  asks first. Client side only (`pages/players/bulk-sheet.ts`): it calls the per-player endpoints one
+  at a time, so each player keeps the "slot still holds this name" check and their own audit entry.
+  The selection is keyed by slot and name, so someone who left or whose slot changed hands drops out.
+  Whoever fails is listed with the server's reason; otherwise one "Kick: N of N done." snackbar. No
+  bulk "mark as known" or custom functions. Not tried in a real Telegram client yet.
 - Map control: current map display, map list, one-tap map change.
 - Raw RCON console (the `rcon` permission) for anything not covered by a dedicated control — same
   trust boundary as `/rcon` in the chat bot.

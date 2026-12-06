@@ -1,0 +1,42 @@
+.names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+  max-height: 20vh;
+  overflow: auto;
+}
+
+.who {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.actions {
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.failures {
+  max-height: 40vh;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    flex-direction: column;
+    padding: 6px 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+.small {
+  font: var(--mat-sys-body-small);
+}
+
+.run {
+  margin-top: 12px;
+}
