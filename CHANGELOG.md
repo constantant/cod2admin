@@ -1,3 +1,14 @@
+## [1.28.0](https://github.com/constantant/cod2admin/releases/tag/v1.28.0) (2026-12-06)
+
+### 🚀 Features
+
+- **miniapp-web:** bulk actions on the player list ([6b37f23](https://github.com/constantant/cod2admin/commit/6b37f23))
+
+### ❤️ Thank You
+
+- Claude Opus 5.5
+- kk
+
 ## [1.27.4](https://github.com/constantant/cod2admin/releases/tag/v1.27.4) (2026-11-29)
 
 ### 🩹 Fixes
